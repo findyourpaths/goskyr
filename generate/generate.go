@@ -312,15 +312,41 @@ type ConfigOptions struct {
 	Offline                    bool
 	OnlyKnownDomainDetailPages bool
 	OnlyVaryingFields          bool
-	RenderJS                   bool
-	RequireDates               bool
-	RequireDetailURL           string
-	RequireString              string
-	StaticFieldEvidence        []StaticFieldEvidence
-	URL                        string
-	WordsDir                   string
-	configID                   scrape.ConfigID
-	configPrefix               string
+	// PushForwardRootSelector opts in to the symmetric counterpart of the
+	// pull-back in root derivation. When the derived shared root selects fewer
+	// DOM nodes than the minimum occurrence a config is generated for (the
+	// class-intersection lockstep merge stops at the wrappers of structurally
+	// different sibling record containers), generation additionally expands one
+	// branch per structural divergence, rooted at the deepest element whose
+	// match count is at least that minimum occurrence and evenly divides the
+	// branch's dominant field occurrence count (e.g. the row level of each
+	// table). It also refuses to emit a nested candidate whose top-level
+	// selector matches fewer nodes than the minimum occurrence it was generated
+	// for — such a config contradicts its own generation premise. Sequential
+	// candidates are exempt: their single-node container is their legitimate
+	// shape (records split by internal repetition). Disabled by default:
+	// generation is then byte-identical to before.
+	PushForwardRootSelector bool
+	RenderJS                bool
+	// RetainParallelSiblingVariants keeps bounded structural alternatives in a
+	// detail concatenation. It retains a below-min-occurrence sibling shape and
+	// a complete family of at most eight full-class variants that normal
+	// class-intersection squashing would merge into one broad column. A larger
+	// family retains no specific variants. The broad column remains; single-page
+	// generation keeps the default filters and squashing.
+	RetainParallelSiblingVariants bool
+	RequireDates                  bool
+	RequireDetailURL              string
+	RequireString                 string
+	StaticFieldEvidence           []StaticFieldEvidence
+	URL                           string
+	WordsDir                      string
+	configID                      scrape.ConfigID
+	configPrefix                  string
+	// minOcc is the minimum occurrence threshold the current generation pass
+	// runs under; the PushForwardRootSelector honesty guard compares nested
+	// candidates' top-level selector match counts against it.
+	minOcc                     int
 	staticFieldEvidenceMatched []bool
 }
 
@@ -520,6 +546,7 @@ func ConfigurationsForGQDocumentWithMinOccurrence(ctx context.Context, cache fet
 	} else {
 		opts.configID.ID = minOccStr
 	}
+	opts.minOcc = minOcc
 
 	// NOTE: Don't add strategy prefix here - this function generates both nested and sequential configs
 	// The prefix is added later in expandAllPossibleConfigs() after the strategy is determined
@@ -583,6 +610,27 @@ func ConfigurationsForGQDocumentWithMinOccurrence(ctx context.Context, cache fet
 
 	exsCache := map[string]string{}
 	rootSel := findSharedRootSelector(ctx, gqdoc, lps)
+
+	// With PushForwardRootSelector enabled, expand pushed-forward record
+	// boundaries first so an honest row-level candidate claims its records
+	// before an equivalent candidate with a coarser boundary is considered.
+	if opts.PushForwardRootSelector {
+		for i, branch := range pushForwardRootBranches(ctx, gqdoc, lps, rootSel, minOcc) {
+			branchOpts := opts
+			branchSuffix := fmt.Sprintf("p%d", i+1)
+			if branchOpts.configID.Field != "" {
+				branchOpts.configID.SubID += branchSuffix
+			} else {
+				branchOpts.configID.ID += branchSuffix
+			}
+			rs, err = expandAllPossibleConfigs(ctx, cache, exsCache, gqdoc, branchOpts, "", branch.lps, branch.root, pagProps, rs)
+			if err != nil {
+				status = "failed_to_expand"
+				return nil, err
+			}
+		}
+	}
+
 	rs, err = expandAllPossibleConfigs(ctx, cache, exsCache, gqdoc, opts, "", lps, rootSel, pagProps, rs)
 	if err != nil {
 		status = "failed_to_expand"
@@ -734,7 +782,11 @@ func expandAllPossibleConfigsWithDepth(ctx context.Context, cache fetch.Cache, e
 		if err != nil {
 			slog.Warn("failed to scrape sequential config, skipping", "opts.configID", opts.configID, "err", err)
 		} else {
-			// Check MinRecords before adding sequential config
+			// Check MinRecords before adding sequential config. The honesty
+			// guard below is nested-only: a sequential candidate's single-node
+			// container is its legitimate shape (records split by internal
+			// repetition), so a below-minOcc top-level selector does not
+			// contradict its generation premise.
 			if opts.MinRecords > 0 && len(seqRecs) < opts.MinRecords {
 				slog.Info("sequential config produced too few records, skipping",
 					"id", seqConfig.ID.String(),
@@ -797,6 +849,18 @@ func expandAllPossibleConfigsWithDepth(ctx context.Context, cache fetch.Cache, e
 			"min_required", opts.MinRecords)
 		include = false
 		status = "failed_min_records"
+	}
+
+	// Honesty guard: a candidate whose top-level selector matches fewer nodes
+	// than the minimum occurrence it was generated for contradicts its own
+	// generation premise (its record boundary cannot yield minOcc records).
+	if opts.PushForwardRootSelector && opts.minOcc > 0 && selectorMatchCount(gqdoc, rootSel) < opts.minOcc {
+		slog.Info("candidate configuration top-level selector matches fewer nodes than its minimum occurrence, excluding",
+			"opts.configID", opts.configID,
+			"selector", rootSel,
+			"min_occ", opts.minOcc)
+		include = false
+		status = "failed_root_selector_below_min_occurrence"
 	}
 
 	if include {

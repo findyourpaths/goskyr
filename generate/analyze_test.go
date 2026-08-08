@@ -3,7 +3,9 @@ package generate
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/findyourpaths/goskyr/fetch"
@@ -537,6 +539,317 @@ func TestSquashLocationManagerPreservesPositionalSiblingAlternatives(t *testing.
 	if countByPath["body > div.card:nth-child(1) > p"] != 0 {
 		t.Fatalf("record-position variant survived; got %#v", countByPath)
 	}
+}
+
+func TestRetainParallelSiblingVariantsKeepsMinorityShapeColumn(t *testing.T) {
+	wrapper := path{
+		{tagName: "body"},
+		{tagName: "article", classes: []string{"training"}},
+		{tagName: "div", classes: []string{"field-item", "field-trainers-display"}},
+		{tagName: "div"},
+	}
+	majority := &locationProps{
+		path:     append(clonePath(wrapper), node{tagName: "p"}),
+		count:    4,
+		examples: []string{"Sue Richmond", "David Allick", "Osnat Arbel", "Uli Sondermann-Becker"},
+	}
+	minority := &locationProps{
+		path: append(clonePath(wrapper), node{
+			tagName:       "div",
+			classes:       []string{"field-item", "field-first-name"},
+			pseudoClasses: []string{"nth-child(1)"},
+		}),
+		count:    1,
+		examples: []string{"Analía Castaños-Davis, MA, LMHC"},
+	}
+	unrelated := &locationProps{
+		path: path{
+			{tagName: "body"},
+			{tagName: "footer"},
+			{tagName: "p", pseudoClasses: []string{"nth-child(2)"}},
+		},
+		count:    1,
+		examples: []string{"Copyright"},
+	}
+	staticLabels := &locationProps{
+		path:     append(clonePath(wrapper), node{tagName: "strong", classes: []string{"label"}}),
+		count:    4,
+		examples: []string{"Trainers", "Trainers", "Trainers", "Trainers"},
+	}
+	all := locationManager{majority, minority, unrelated, staticLabels}
+	kept := locationManager{majority}
+
+	got := retainParallelSiblingVariants(all, kept, 2)
+	if len(got) != 1 {
+		t.Fatalf("retained %d variants, want 1 (the parallel minority shape); got %#v", len(got), got)
+	}
+	want := "body > article.training > div.field-item.field-trainers-display > div > div.field-item.field-first-name"
+	if got[0].path.string() != want {
+		t.Fatalf("retained path = %q, want %q (nth-child stripped)", got[0].path.string(), want)
+	}
+	if got[0] == minority {
+		t.Fatal("retained variant must be a clone, not the original locationProps")
+	}
+}
+
+func TestAnalyzePageRetainParallelSiblingVariantsIsOptIn(t *testing.T) {
+	ctx := context.Background()
+	endFn, err := observability.InitAll(ctx, t.TempDir(), true)
+	if err != nil {
+		t.Fatalf("InitAll: %v", err)
+	}
+	defer func() {
+		if err := endFn(); err != nil {
+			t.Fatalf("end observability: %v", err)
+		}
+	}()
+
+	htmlStr := `<html><body><main>
+<article class="training"><div class="field-item field-trainers-display"><div><p>Sue Richmond</p></div></div></article>
+<article class="training"><div class="field-item field-trainers-display"><div><p>David Allick</p></div></div></article>
+<article class="training"><div class="field-item field-trainers-display"><div><p>Osnat Arbel</p></div></div></article>
+<article class="training"><div class="field-item field-trainers-display"><div><p>Uli Sondermann-Becker</p></div></div></article>
+<article class="training"><div class="field-item field-trainers-display"><div><div class="field-item field-first-name">Analía Castaños-Davis, MA, LMHC</div></div></div></article>
+</main></body></html>`
+
+	without, _, err := analyzePage(ctx, ConfigOptions{Batch: true, OnlyVaryingFields: true}, htmlStr, 2)
+	if err != nil {
+		t.Fatalf("analyzePage without retention: %v", err)
+	}
+	with, _, err := analyzePage(ctx, ConfigOptions{Batch: true, OnlyVaryingFields: true, RetainParallelSiblingVariants: true}, htmlStr, 2)
+	if err != nil {
+		t.Fatalf("analyzePage with retention: %v", err)
+	}
+
+	minorityPath := "body > main > article.training > div.field-item.field-trainers-display > div > div.field-item.field-first-name"
+	if hasLocationPath(without, minorityPath) {
+		t.Fatalf("default analysis retained minority path %q", minorityPath)
+	}
+	if !hasLocationPath(with, minorityPath) {
+		t.Fatalf("enabled analysis omitted minority path %q", minorityPath)
+	}
+}
+
+func TestAnalyzePageRetainParallelSiblingVariantsFailsClosedOnClassFamilyOverflow(t *testing.T) {
+	ctx := context.Background()
+	endFn, err := observability.InitAll(ctx, t.TempDir(), true)
+	if err != nil {
+		t.Fatalf("InitAll: %v", err)
+	}
+	defer func() {
+		if err := endFn(); err != nil {
+			t.Fatalf("end observability: %v", err)
+		}
+	}()
+
+	// Nine non-domain sibling classes exceed the enabled cap at its first
+	// unsupported cardinality. Default and explicit
+	// flag-off analysis must remain exact, while flag-on retains no partial subset.
+	var html strings.Builder
+	html.WriteString("<html><body><main>")
+	for record := 0; record < 3; record++ {
+		html.WriteString(`<article class="course">`)
+		for variant := 0; variant < maxClassIntersectionVariantsPerLocation+1; variant++ {
+			fmt.Fprintf(&html,
+				`<div class="field-item kind-%02d field-type--text-long field--label-above"><div><p>value-%02d-%02d</p></div></div>`,
+				variant, variant, record,
+			)
+		}
+		html.WriteString("</article>")
+	}
+	html.WriteString("</main></body></html>")
+	htmlStr := html.String()
+
+	baseline, _, err := analyzePage(ctx, ConfigOptions{Batch: true, OnlyVaryingFields: true}, htmlStr, 2)
+	if err != nil {
+		t.Fatalf("analyzePage baseline: %v", err)
+	}
+	flagOff, _, err := analyzePage(ctx, ConfigOptions{Batch: true, OnlyVaryingFields: true, RetainParallelSiblingVariants: false}, htmlStr, 2)
+	if err != nil {
+		t.Fatalf("analyzePage flag off: %v", err)
+	}
+	if !reflect.DeepEqual(flagOff, baseline) {
+		t.Fatalf("flag-off locations changed\nbaseline: %#v\nflag-off: %#v", baseline, flagOff)
+	}
+	with, _, err := analyzePage(ctx, ConfigOptions{Batch: true, OnlyVaryingFields: true, RetainParallelSiblingVariants: true}, htmlStr, 2)
+	if err != nil {
+		t.Fatalf("analyzePage with retention: %v", err)
+	}
+	if !reflect.DeepEqual(with, baseline) {
+		t.Fatalf("overflowing enabled analysis retained a partial family\nbaseline: %#v\nenabled: %#v", baseline, with)
+	}
+
+	broadPath := "body > main > article.course > div.field-item.field-type--text-long.field--label-above > div > p"
+	if !hasLocationPath(baseline, broadPath) {
+		t.Fatalf("baseline omitted broad path %q", broadPath)
+	}
+	for variant := 0; variant < maxClassIntersectionVariantsPerLocation+1; variant++ {
+		want := fmt.Sprintf("body > main > article.course > div.field--label-above.field-item.field-type--text-long.kind-%02d > div > p", variant)
+		if hasLocationPath(baseline, want) {
+			t.Fatalf("flag-off analysis retained class-specific path %q", want)
+		}
+		if hasLocationPath(with, want) {
+			t.Fatalf("overflowing enabled analysis retained class-specific path %q", want)
+		}
+	}
+	if !hasLocationPath(with, broadPath) {
+		t.Fatalf("enabled analysis omitted %q", broadPath)
+	}
+}
+
+func TestAnalyzePageRetainParallelSiblingVariantsPreservesIFSCMSFieldFamily(t *testing.T) {
+	ctx := context.Background()
+	endFn, err := observability.InitAll(ctx, t.TempDir(), true)
+	if err != nil {
+		t.Fatalf("InitAll: %v", err)
+	}
+	defer func() {
+		if err := endFn(); err != nil {
+			t.Fatalf("end observability: %v", err)
+		}
+	}()
+
+	// The real IFS detail family has seven structural siblings: trainers,
+	// application, schedule, location, coordinator, additional information,
+	// and introduction. Ten pages use a p trainer leaf; the eleventh uses the
+	// minority field-first-name div leaf that the sibling-retention rule joins.
+	fieldClasses := []string{
+		"field-location",
+		"field-schedule",
+		"field-trainers-display",
+		"field-to-apply",
+		"field-coordinator",
+		"field-additional-information",
+		"field-intro",
+	}
+	if got, want := len(fieldClasses), maxClassIntersectionVariantsPerLocation-1; got != want {
+		t.Fatalf("IFS fixture variants = %d, want exactly one below cap %d", got, maxClassIntersectionVariantsPerLocation)
+	}
+	var html strings.Builder
+	html.WriteString("<html><body><main>")
+	for page := 0; page < 11; page++ {
+		html.WriteString(`<article class="training">`)
+		for _, class := range fieldClasses {
+			if (class == "field-additional-information" && page >= 5) || (class == "field-intro" && page >= 3) {
+				continue
+			}
+			fmt.Fprintf(&html, `<div class="field-item %s field-type--text-long field--label-above"><div>`, class)
+			if class == "field-trainers-display" && page == 10 {
+				fmt.Fprintf(&html, `<div class="field-item field-first-name field-type--string field--label-hidden">trainer-%d</div>`, page)
+			} else {
+				fmt.Fprintf(&html, "<p>%s-%d</p>", class, page)
+			}
+			html.WriteString("</div></div>")
+		}
+		html.WriteString("</article>")
+	}
+	html.WriteString("</main></body></html>")
+
+	baseline, _, err := analyzePage(ctx, ConfigOptions{Batch: true, OnlyVaryingFields: true}, html.String(), 2)
+	if err != nil {
+		t.Fatalf("analyzePage baseline: %v", err)
+	}
+	with, _, err := analyzePage(ctx, ConfigOptions{Batch: true, OnlyVaryingFields: true, RetainParallelSiblingVariants: true}, html.String(), 2)
+	if err != nil {
+		t.Fatalf("analyzePage with retention: %v", err)
+	}
+	if got, want := len(with)-len(baseline), len(fieldClasses)+1; got != want {
+		t.Fatalf("enabled additions = %d, want seven class variants plus one minority trainer leaf = %d", got, want)
+	}
+
+	broadPath := "body > main > article.training > div.field-item.field-type--text-long.field--label-above > div > p"
+	if !hasLocationPath(baseline, broadPath) || !hasLocationPath(with, broadPath) {
+		t.Fatalf("broad CMS selector missing: baseline=%#v with=%#v", baseline, with)
+	}
+	wantVariantClasses := map[string]string{
+		"field-additional-information": "field--label-above.field-additional-information.field-item.field-type--text-long",
+		"field-coordinator":            "field--label-above.field-coordinator.field-item.field-type--text-long",
+		"field-intro":                  "field--label-above.field-intro.field-item.field-type--text-long",
+		"field-location":               "field--label-above.field-item.field-location.field-type--text-long",
+		"field-schedule":               "field--label-above.field-item.field-schedule.field-type--text-long",
+		"field-to-apply":               "field--label-above.field-item.field-to-apply.field-type--text-long",
+		"field-trainers-display":       "field--label-above.field-item.field-trainers-display.field-type--text-long",
+	}
+	for fieldClass, selectorClasses := range wantVariantClasses {
+		want := fmt.Sprintf("body > main > article.training > div.%s > div > p", selectorClasses)
+		if !hasLocationPath(with, want) {
+			t.Fatalf("enabled analysis omitted CMS class variant %q for %s; got %q", want, fieldClass, locationPaths(with))
+		}
+	}
+	trainerPath := "body > main > article.training > div.field--label-above.field-item.field-trainers-display.field-type--text-long > div > p"
+	minorityTrainerPath := "body > main > article.training > div.field-item.field-trainers-display.field-type--text-long.field--label-above > div > div.field-item.field-first-name.field-type--string.field--label-hidden"
+	if !hasLocationPath(with, trainerPath) || !hasLocationPath(with, minorityTrainerPath) {
+		t.Fatalf("trainer shapes missing: majority=%t minority=%t", hasLocationPath(with, trainerPath), hasLocationPath(with, minorityTrainerPath))
+	}
+}
+
+func TestSquashClassIntersectionVariantsCanonicalizesClassOrder(t *testing.T) {
+	raw := locationManager{
+		&locationProps{path: path{{tagName: "body"}, {tagName: "div", classes: []string{"component", "panel", "kind-primary"}}, {tagName: "p"}}, count: 1, examples: []string{"one"}},
+		&locationProps{path: path{{tagName: "body"}, {tagName: "div", classes: []string{"kind-primary", "panel", "component"}}, {tagName: "p"}}, count: 1, examples: []string{"two"}},
+		&locationProps{path: path{{tagName: "body"}, {tagName: "div", classes: []string{"component", "panel", "kind-secondary"}}, {tagName: "p"}}, count: 1, examples: []string{"three"}},
+		&locationProps{path: path{{tagName: "body"}, {tagName: "div", classes: []string{"component", "panel", "kind-secondary"}}, {tagName: "p"}}, count: 1, examples: []string{"four"}},
+	}
+
+	got := squashLocationManagerWithClassIntersectionVariants(raw, 2, true)
+	if len(got) != 3 {
+		t.Fatalf("class-variant inputs produced %d locations, want broad plus two strict variants: %#v", len(got), got)
+	}
+	broadPath := "body > div.component.panel > p"
+	if !hasLocationPath(got, broadPath) {
+		t.Fatalf("ordinary broad selector missing: %#v", got)
+	}
+	for _, lp := range got {
+		if lp.path.string() == broadPath && lp.count != 4 {
+			t.Fatalf("ordinary broad count = %d, want 4", lp.count)
+		}
+		if lp.path.string() == "body > div.component.kind-primary.panel > p" && lp.count == 2 {
+			return
+		}
+	}
+	t.Fatalf("canonical primary strict selector with count 2 missing: %#v", got)
+}
+
+func TestSquashClassIntersectionVariantsRetainsNoPartialOverflowFamily(t *testing.T) {
+	raw := locationManager{}
+	for variant := maxClassIntersectionVariantsPerLocation; variant >= 0; variant-- {
+		class := fmt.Sprintf("kind-%02d", variant)
+		for i := 0; i < 2; i++ {
+			raw = append(raw, &locationProps{
+				path:     path{{tagName: "body"}, {tagName: "div", classes: []string{"component", "panel", class}}, {tagName: "p"}},
+				count:    1,
+				examples: []string{fmt.Sprintf("%s-%d", class, i)},
+			})
+		}
+	}
+
+	got := squashLocationManagerWithClassIntersectionVariants(raw, 2, true)
+	if len(got) != 1 {
+		t.Fatalf("overflow family produced %d locations, want broad selector only: %#v", len(got), got)
+	}
+	for variant := 0; variant <= maxClassIntersectionVariantsPerLocation; variant++ {
+		want := fmt.Sprintf("body > div.component.kind-%02d.panel > p", variant)
+		if hasLocationPath(got, want) {
+			t.Fatalf("partial overflow variant %q survived: %#v", want, got)
+		}
+	}
+}
+
+func hasLocationPath(lps []*locationProps, want string) bool {
+	for _, lp := range lps {
+		if lp.path.string() == want {
+			return true
+		}
+	}
+	return false
+}
+
+func locationPaths(lps []*locationProps) []string {
+	paths := make([]string, 0, len(lps))
+	for _, lp := range lps {
+		paths = append(paths, lp.path.string())
+	}
+	return paths
 }
 
 func TestDateDominatedText(t *testing.T) {

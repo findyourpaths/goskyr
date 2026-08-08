@@ -28,6 +28,13 @@ import (
 
 var DoDebug = true
 
+// maxClassIntersectionVariantsPerLocation bounds the opt-in structural
+// alternatives added beside one class-intersection-squashed location. Eight
+// covers the observed seven-member CMS field family with one spare. A larger
+// family retains no specific alternatives, because choosing a partial subset
+// would ask structural generation to guess which sibling has domain meaning.
+const maxClassIntersectionVariantsPerLocation = 8
+
 // analyzePage parses HTML and discovers repeating patterns by tokenizing the HTML, tracking element
 // paths, and identifying fields that appear at least minOcc times.
 func analyzePage(ctx context.Context, opts ConfigOptions, htmlStr string, minOcc int) ([]*locationProps, []*locationProps, error) {
@@ -91,7 +98,7 @@ func analyzePage(ctx context.Context, opts ConfigOptions, htmlStr string, minOcc
 		}
 	}
 
-	a.LocMan = squashLocationManager(a.LocMan, minOcc)
+	a.LocMan = squashLocationManagerWithClassIntersectionVariants(a.LocMan, minOcc, opts.RetainParallelSiblingVariants)
 	a.PagMan = squashLocationManager(a.PagMan, 3)
 	for i, lp := range a.LocMan {
 		locManSquasheds = append(locManSquasheds, lp.DebugString())
@@ -109,6 +116,13 @@ func analyzePage(ctx context.Context, opts ConfigOptions, htmlStr string, minOcc
 	// Set the field names now and log what gets filtered out.
 	if err := a.LocMan.setFieldNames(opts.ModelName, opts.WordsDir); err != nil {
 		return nil, nil, err
+	}
+
+	// Snapshot the named, squashed manager so parallel sibling variants dropped
+	// by the frequency/static filters below can be rescued afterwards.
+	var preFilterLocMan locationManager
+	if opts.RetainParallelSiblingVariants {
+		preFilterLocMan = append(locationManager{}, a.LocMan...)
 	}
 
 	a.LocMan = filterBelowMinCount(a.LocMan, minOcc)
@@ -147,6 +161,14 @@ func analyzePage(ctx context.Context, opts ConfigOptions, htmlStr string, minOcc
 			if DoDebug && slog.Default().Enabled(ctx, slog.LevelDebug) {
 				slog.Debug("after filtering static pags", "i", i, "lp", lp.DebugString())
 			}
+		}
+	}
+
+	if opts.RetainParallelSiblingVariants {
+		retained := retainParallelSiblingVariants(preFilterLocMan, a.LocMan, minOcc)
+		a.LocMan = append(a.LocMan, retained...)
+		for _, lp := range retained {
+			retLocMans = append(retLocMans, lp.DebugString())
 		}
 	}
 
@@ -352,6 +374,153 @@ func pullBackRootSelector(ctx context.Context, rootSel path, gqdoc *fetch.Docume
 	}
 
 	return ret
+}
+
+// selectorMatchCount returns how many DOM nodes the selector string matches in
+// the document, using the same Find/Filter idiom as pullBackRootSelector.
+func selectorMatchCount(gqdoc *fetch.Document, selStr string) int {
+	if selStr == "" {
+		return 0
+	}
+	return gqdoc.Document.Selection.Find(selStr).Filter(selStr).Length()
+}
+
+// pushedRootBranch pairs a pushed-forward record-boundary selector with the
+// field locations that live beneath it. Field selectors generated relative to
+// root stay valid because root is a structural prefix (with intersected
+// classes) of every member location's path.
+type pushedRootBranch struct {
+	root path
+	lps  []*locationProps
+}
+
+// pushForwardRootBranches is the symmetric counterpart of pullBackRootSelector.
+// The lockstep class-intersection merge in findSharedRootSelector stops at the
+// first structural divergence, so on a page with structurally different sibling
+// record containers (e.g. two tables whose row nesting depths differ) the
+// shared root lands on the containers' wrappers and every candidate folds all
+// rows into one record per wrapper. When the derived root selects fewer nodes
+// than minOcc even though every retained field occurs at least minOcc times,
+// this walks DOWN from the derived root, splitting into a branch per structural
+// divergence, and pushes each branch's root to the deepest element whose DOM
+// match count is at least minOcc and evenly divides the branch's dominant field
+// occurrence count (equality included) — e.g. the `tbody > tr` level matching 8
+// for fields occurring 8 (or, merged across columns, 16) times. Only branches
+// that reach such an honest record boundary are returned; the caller still runs
+// the ordinary expansion from the derived root, so no existing candidate space
+// is lost. Like the derivation it complements, this is purely structural: DOM
+// paths and match counts decide everything.
+func pushForwardRootBranches(ctx context.Context, gqdoc *fetch.Document, lps []*locationProps, rootSel path, minOcc int) []pushedRootBranch {
+	// Tracing
+	ctx, span := otel.Tracer("github.com/findyourpaths/goskyr/generate").Start(ctx, fmt.Sprintf("generate.pushForwardRootBranches(%d, %q, %d)", len(lps), rootSel.string(), minOcc))
+
+	// Metering
+	var rets []string
+	defer func() {
+		observability.Add(ctx, observability.Instruments.Generate, 1,
+			attribute.Int("arg.lps.len", len(lps)),
+			attribute.String("arg.root_sel", rootSel.string()),
+			attribute.Int("arg.minocc", minOcc),
+			attribute.String("ret", strings.Join(rets, "\n")),
+		)
+		span.End()
+	}()
+
+	if minOcc <= 0 || len(lps) == 0 {
+		return nil
+	}
+	if selectorMatchCount(gqdoc, rootSel.string()) >= minOcc {
+		// The derived root already selects an honest record boundary.
+		return nil
+	}
+	for _, lp := range lps {
+		if len(lp.path) <= len(rootSel) {
+			// A root that already reaches a field's leaf (possible for a
+			// singleton location) cannot be pushed further down.
+			return nil
+		}
+	}
+
+	var branches []pushedRootBranch
+	branchIndexByRoot := map[string]int{}
+	emit := func(root path, branchLPs []*locationProps) {
+		if len(root) <= len(rootSel) {
+			return
+		}
+		key := root.string()
+		if i, found := branchIndexByRoot[key]; found {
+			branches[i].lps = append(branches[i].lps, branchLPs...)
+			return
+		}
+		branchIndexByRoot[key] = len(branches)
+		branches = append(branches, pushedRootBranch{root: root, lps: branchLPs})
+	}
+
+	var descend func(cur path, curLPs []*locationProps, best path)
+	descend = func(cur path, curLPs []*locationProps, best path) {
+		depth := len(cur)
+
+		// Group members by structural match at this depth, merging classes by
+		// intersection exactly as findSharedRootSelector and findClusters do.
+		type branchGroup struct {
+			merged node
+			lps    []*locationProps
+			atLeaf bool
+		}
+		var groups []branchGroup
+		for _, lp := range curLPs {
+			n := lp.path[depth]
+			placed := false
+			for gi := range groups {
+				if ok, m := groups[gi].merged.structuralMatch(n); ok {
+					groups[gi].merged = m
+					groups[gi].lps = append(groups[gi].lps, lp)
+					groups[gi].atLeaf = groups[gi].atLeaf || len(lp.path) <= depth+1
+					placed = true
+					break
+				}
+			}
+			if !placed {
+				groups = append(groups, branchGroup{merged: n, lps: []*locationProps{lp}, atLeaf: len(lp.path) <= depth+1})
+			}
+		}
+
+		for _, g := range groups {
+			gBest := best
+			if len(groups) > 1 {
+				// A structural divergence starts a fresh branch: roots above
+				// the split belong to the ordinary derived-root expansion.
+				gBest = nil
+			}
+			if g.atLeaf {
+				// A member's leaf sits at the next level; the branch root must
+				// stay strictly above the fields it scopes, mirroring
+				// findSharedRootSelector's end condition.
+				emit(gBest, g.lps)
+				continue
+			}
+			next := appendPath(cur, g.merged)
+			dominantCount := 0
+			for _, lp := range g.lps {
+				if lp.count > dominantCount {
+					dominantCount = lp.count
+				}
+			}
+			if n := selectorMatchCount(gqdoc, next.string()); n >= minOcc && dominantCount%n == 0 {
+				gBest = next
+			}
+			descend(next, g.lps, gBest)
+		}
+	}
+	descend(rootSel, lps, nil)
+
+	for _, b := range branches {
+		rets = append(rets, fmt.Sprintf("%q: %d locations", b.root.string(), len(b.lps)))
+		if DoDebug {
+			slog.Debug("pushForwardRootBranches() pushed", "root", b.root.string(), "len(lps)", len(b.lps))
+		}
+	}
+	return branches
 }
 
 // shortenRootSelector shortens a path by removing elements from the beginning until a threshold
@@ -565,6 +734,10 @@ func relativeLocationSelector(lp *locationProps, rootSelector path) string {
 // tricky question is 'when are two locationProps close enough to be merged
 // into one?'
 func squashLocationManager(l locationManager, minOcc int) locationManager {
+	return squashLocationManagerWithClassIntersectionVariants(l, minOcc, false)
+}
+
+func squashLocationManagerWithClassIntersectionVariants(l locationManager, minOcc int, retainClassVariants bool) locationManager {
 	// Pre-compute: for each path (ignoring nth-child), count total occurrences.
 	// This handles patterns that repeat across parallel subtrees (e.g., event cards
 	// inside multiple profile pages in a concatenated document). The per-parent
@@ -574,6 +747,7 @@ func squashLocationManager(l locationManager, minOcc int) locationManager {
 
 	squashed := locationManager{}
 	positional := locationManager{}
+	strictFamilies := map[*locationProps]locationManager{}
 	for i := len(l) - 1; i >= 0; i-- {
 		lp := l[i]
 		if variant := positionalNthChildVariant(lp, minOcc, pathCounts); variant != nil {
@@ -581,7 +755,14 @@ func squashLocationManager(l locationManager, minOcc int) locationManager {
 		}
 		stripped := cloneLocationProps(lp)
 		stripNthChild(stripped, minOcc, pathCounts)
-		squashed = mergeLocationProp(squashed, stripped)
+		var family *locationProps
+		squashed, family = mergeLocationPropFamily(squashed, stripped)
+		if retainClassVariants {
+			strictFamilies[family] = mergeExactLocationProp(strictFamilies[family], classSpecificLocationVariant(lp))
+		}
+	}
+	if retainClassVariants {
+		squashed = append(squashed, retainClassIntersectionVariants(strictFamilies, minOcc)...)
 	}
 	return append(squashed, positional...)
 }
@@ -611,15 +792,124 @@ func pathStringWithoutNthChild(p path) string {
 	return strings.Join(parts, " > ")
 }
 
+func canonicalPathStringWithoutNthChild(p path) string {
+	var parts []string
+	for _, n := range p {
+		s := n.tagName
+		for _, class := range canonicalClasses(n.classes) {
+			s += "." + class
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, " > ")
+}
+
 // mergeLocationProp merges lp into the first matching entry of l
 // (checkAndUpdateLocProps), appending it as a new entry when none matches.
 func mergeLocationProp(l locationManager, lp *locationProps) locationManager {
+	l, _ = mergeLocationPropFamily(l, lp)
+	return l
+}
+
+func mergeLocationPropFamily(l locationManager, lp *locationProps) (locationManager, *locationProps) {
 	for _, existing := range l {
 		if checkAndUpdateLocProps(existing, lp) {
-			return l
+			return l, existing
 		}
 	}
+	return append(l, lp), lp
+}
+
+// retainClassIntersectionVariants preserves a complete, bounded family of
+// full-class alternatives that normal squashing merged into a broader selector.
+// It is deliberately structural: occurrence floors and class subsets decide
+// eligibility; no field names, values, or caller-provided semantics take part.
+// A family larger than maxClassIntersectionVariantsPerLocation fails closed so
+// generation never guesses a partial subset based on occurrence or lexical rank.
+func retainClassIntersectionVariants(strictFamilies map[*locationProps]locationManager, minOcc int) locationManager {
+	families := make([]*locationProps, 0, len(strictFamilies))
+	for broad := range strictFamilies {
+		families = append(families, broad)
+	}
+	sort.Slice(families, func(i, j int) bool { return families[i].path.string() < families[j].path.string() })
+	retained := locationManager{}
+	for _, broad := range families {
+		eligible := locationManager{}
+		for _, variant := range strictFamilies[broad] {
+			if variant.count < minOcc || !classIntersectionLoss(broad, variant) {
+				continue
+			}
+			eligible = append(eligible, variant)
+		}
+		if len(eligible) > maxClassIntersectionVariantsPerLocation {
+			continue
+		}
+		sort.Slice(eligible, func(i, j int) bool { return eligible[i].path.string() < eligible[j].path.string() })
+		retained = append(retained, eligible...)
+	}
+	return retained
+}
+
+func classSpecificLocationVariant(lp *locationProps) *locationProps {
+	variant := cloneLocationProps(lp)
+	for i := range variant.path {
+		variant.path[i].classes = canonicalClasses(filterAutoGeneratedClasses(variant.path[i].classes))
+		variant.path[i].pseudoClasses = nil
+	}
+	variant.iStrip = 0
+	return variant
+}
+
+func canonicalClasses(classes []string) []string {
+	classes = append([]string(nil), classes...)
+	sort.Strings(classes)
+	return slices.Compact(classes)
+}
+
+func sameClassSet(first, second []string) bool {
+	return slices.Equal(canonicalClasses(first), canonicalClasses(second))
+}
+
+func mergeExactLocationProp(l locationManager, lp *locationProps) locationManager {
+	for _, existing := range l {
+		if !sameExactLocation(existing, lp) {
+			continue
+		}
+		existing.count += lp.count
+		existing.examples = append(existing.examples, lp.examples...)
+		return l
+	}
 	return append(l, lp)
+}
+
+func sameExactLocation(first, second *locationProps) bool {
+	if first.textIndex != second.textIndex || first.attr != second.attr || len(first.path) != len(second.path) {
+		return false
+	}
+	for i, firstNode := range first.path {
+		secondNode := second.path[i]
+		if firstNode.tagName != secondNode.tagName || !sameClassSet(firstNode.classes, secondNode.classes) || !slices.Equal(firstNode.pseudoClasses, secondNode.pseudoClasses) {
+			return false
+		}
+	}
+	return true
+}
+
+func classIntersectionLoss(broad, variant *locationProps) bool {
+	if broad.textIndex != variant.textIndex || broad.attr != variant.attr || len(broad.path) != len(variant.path) {
+		return false
+	}
+	lost := false
+	for i, broadNode := range broad.path {
+		variantNode := variant.path[i]
+		if broadNode.tagName != variantNode.tagName || !slices.Equal(broadNode.pseudoClasses, variantNode.pseudoClasses) {
+			return false
+		}
+		if !sameClassSet(broadNode.classes, variantNode.classes) {
+			lost = true
+		}
+	}
+	return lost
 }
 
 // positionalNthChildVariant returns the positional candidate for a repeating
@@ -954,6 +1244,63 @@ func filterBelowMinCount(lps []*locationProps, minCount int) []*locationProps {
 		kept = append(kept, lp)
 	}
 	return kept
+}
+
+// retainParallelSiblingVariants returns the below-minOcc locations from all
+// (the squashed, named, pre-filter manager) that are structurally parallel
+// siblings of a location kept by the frequency/static filters: same attribute,
+// same text index, same path depth, and an identical parent path ignoring
+// nth-child. This is the heterogeneous per-page shape case — a CMS field
+// rendered as `wrapper > div > p` on most pages of a concatenated corpus and
+// as `wrapper > div > div.field-name` on one page. The minority location can
+// never merge with the majority column (different leaf tag/classes), occurs
+// fewer than minOcc times, and carries one example, so both filters drop it
+// and the minority page's field value vanishes from every generated candidate.
+// Like positionalNthChildVariant, this preserves a structural alternative
+// beside the ordinary result rather than changing how locations merge; the
+// consumer's oracle/schema scoring owns semantic verification of the extra
+// column. Rescued clones have remaining nth-child pseudo classes stripped so
+// the selector is portable across pages (the leaf's structural classes are the
+// discriminator, not its per-page sibling position).
+func retainParallelSiblingVariants(all, kept locationManager, minOcc int) locationManager {
+	type siblingContext struct {
+		parent    string
+		depth     int
+		attr      string
+		textIndex int
+	}
+	contextOf := func(lp *locationProps) siblingContext {
+		return siblingContext{
+			parent:    canonicalPathStringWithoutNthChild(lp.path[:len(lp.path)-1]),
+			depth:     len(lp.path),
+			attr:      lp.attr,
+			textIndex: lp.textIndex,
+		}
+	}
+	keptSet := make(map[*locationProps]bool, len(kept))
+	keptContexts := map[siblingContext]bool{}
+	for _, lp := range kept {
+		keptSet[lp] = true
+		if len(lp.path) == 0 {
+			continue
+		}
+		keptContexts[contextOf(lp)] = true
+	}
+	var out locationManager
+	for _, lp := range all {
+		if keptSet[lp] || lp.count >= minOcc || len(lp.path) == 0 || len(lp.examples) == 0 {
+			continue
+		}
+		if !keptContexts[contextOf(lp)] {
+			continue
+		}
+		variant := cloneLocationProps(lp)
+		for i := range variant.path {
+			variant.path[i].pseudoClasses = nil
+		}
+		out = mergeLocationProp(out, variant)
+	}
+	return out
 }
 
 // filterStaticFields removes location properties where all examples have the
