@@ -141,6 +141,23 @@ fields:
 
 **Implementation**: `GQSelection()` function
 
+### Shared ancestor context
+
+A field location can set `ancestor_selector` to select the nearest matching strict ancestor of its record root before applying `selector`. This supports one event card per record with a shared enclosing room time:
+
+```yaml
+selector: .room .event
+fields:
+  - name: title
+    location: {selector: .event-title}
+  - name: schedule
+    location: {ancestor_selector: .room, selector: .event-time}
+```
+
+The field does not search other rooms or the whole document if its ancestor or value is absent. The record itself cannot match its own ancestor selector. An empty field selector reads the selected ancestor itself; attributes and text/HTML/Markdown/date/URL values use the same selection helper. Invalid ancestor CSS returns an extraction error. Existing configurations with no `ancestor_selector` retain record-relative behavior. The number of records remains the number of matched event elements. Configuration generation does not yet discover ancestor locations automatically. Nested extraction retains the original DOM; sequential chunk reconstruction cannot access ancestors outside its reconstructed chunk.
+
+`TestAncestorLocationPreservesContributionGroups` covers multiple children, joint presenters, a fourth contribution, another room, a nearest ancestor without time, and a child without a room. `TestAncestorLocationFieldKinds` covers ancestor attributes, HTML/Markdown/text, URL resolution, malformed CSS, and unchanged local extraction.
+
 ### Sequential Strategy
 
 **Use case**: When record data is split across sibling elements rather than nested in a single container.
@@ -699,3 +716,15 @@ scrapers:
     - selector: a.register
       attribute: href
 ```
+
+
+### Following sibling field context
+
+`location.following_siblings_until` selects following element siblings before a
+matching CSS boundary (excluded), or parent end if none exists. Empty selector
+reads all selected siblings. A nonempty selector includes matching sibling
+elements and descendants in DOM order. The boundary only tests siblings, so a
+nested heading does not truncate the section. Adjacent boundaries yield an
+empty field. It cannot combine with `ancestor_selector`. Invalid context CSS is
+an extraction error. Text, HTML, Markdown and URL extraction share this selector
+owner; default record-local behavior and `until_selector` are unchanged.

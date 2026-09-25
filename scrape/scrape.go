@@ -271,19 +271,21 @@ type RegexConfig struct {
 
 // ElementLocation is used to find a specific string in a html document
 type ElementLocation struct {
-	Selector       string      `yaml:"selector,omitempty"`
-	JsonSelector   string      `yaml:"json_selector,omitempty"`
-	ChildIndex     int         `yaml:"child_index,omitempty"`
-	RegexExtract   RegexConfig `yaml:"regex_extract,omitempty"`
-	Attr           string      `yaml:"attr,omitempty"`
-	MaxLength      int         `yaml:"max_length,omitempty"`
-	EntireSubtree  bool        `yaml:"entire_subtree,omitempty"`
-	AllNodes       bool        `yaml:"all_nodes,omitempty"`
-	Separator      string      `yaml:"separator,omitempty"`       // Intra-node sibling separator (default: \x1F)
-	NodeSeparator  string      `yaml:"node_separator,omitempty"`  // Inter-node separator (default: \x1E)
-	StripTags      bool        `yaml:"strip_tags,omitempty"`      // Only insert separators between block-level elements
-	CollapseSpaces bool        `yaml:"collapse_spaces,omitempty"` // Collapse runs of 2+ spaces to single space
-	UntilSelector  string      `yaml:"until_selector,omitempty"`  // Stop extracting text when hitting a child matching this CSS selector
+	AncestorSelector       string      `yaml:"ancestor_selector,omitempty"`        // Nearest strict ancestor used as this location's context
+	FollowingSiblingsUntil string      `yaml:"following_siblings_until,omitempty"` // Following sibling elements before this excluded boundary, or parent end
+	Selector               string      `yaml:"selector,omitempty"`
+	JsonSelector           string      `yaml:"json_selector,omitempty"`
+	ChildIndex             int         `yaml:"child_index,omitempty"`
+	RegexExtract           RegexConfig `yaml:"regex_extract,omitempty"`
+	Attr                   string      `yaml:"attr,omitempty"`
+	MaxLength              int         `yaml:"max_length,omitempty"`
+	EntireSubtree          bool        `yaml:"entire_subtree,omitempty"`
+	AllNodes               bool        `yaml:"all_nodes,omitempty"`
+	Separator              string      `yaml:"separator,omitempty"`       // Intra-node sibling separator (default: \x1F)
+	NodeSeparator          string      `yaml:"node_separator,omitempty"`  // Inter-node separator (default: \x1E)
+	StripTags              bool        `yaml:"strip_tags,omitempty"`      // Only insert separators between block-level elements
+	CollapseSpaces         bool        `yaml:"collapse_spaces,omitempty"` // Collapse runs of 2+ spaces to single space
+	UntilSelector          string      `yaml:"until_selector,omitempty"`  // Stop extracting text when hitting a child matching this CSS selector
 }
 
 // TransformConfig is used to replace an existing substring with some other
@@ -1919,6 +1921,49 @@ func extractStringField(extractFn func(*ElementLocation, *fetch.Selection) (stri
 
 var collapseSpacesRE = regexp.MustCompile(`[ ]{2,}`)
 
+// selectLocation keeps record-local extraction as the default. An explicit
+// ancestor selector changes only this field location's context, starting at
+// the parent so the selected record itself never counts as its own ancestor.
+// A missing ancestor leaves an empty selection, with no wider fallback.
+// A following-sibling context instead selects the section after this record,
+// excluding the boundary and never crossing its parent. These contexts cannot
+// be combined. A selector filters both sibling roots and their descendants.
+func selectLocation(e *ElementLocation, sel *fetch.Selection) (*fetch.Selection, error) {
+	if e.AncestorSelector != "" && e.FollowingSiblingsUntil != "" {
+		return nil, fmt.Errorf("ancestor_selector and following_siblings_until are mutually exclusive")
+	}
+	if e.FollowingSiblingsUntil != "" {
+		boundary, err := cascadia.Compile(e.FollowingSiblingsUntil)
+		if err != nil {
+			return nil, fmt.Errorf("invalid following_siblings_until %q: %w", e.FollowingSiblingsUntil, err)
+		}
+		rangeSelection := sel.Selection.NextUntilMatcher(boundary)
+		if e.Selector == "" {
+			return fetch.NewSelection(rangeSelection), nil
+		}
+		matcher, err := cascadia.Compile(e.Selector)
+		if err != nil {
+			return nil, fmt.Errorf("invalid sibling-range selector %q: %w", e.Selector, err)
+		}
+		selected := rangeSelection.Slice(0, 0)
+		rangeSelection.Each(func(_ int, sibling *goquery.Selection) {
+			selected = selected.AddSelection(sibling.FilterMatcher(matcher)).AddSelection(sibling.FindMatcher(matcher))
+		})
+		return fetch.NewSelection(selected), nil
+	}
+	if e.AncestorSelector != "" {
+		matcher, err := cascadia.Compile(e.AncestorSelector)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ancestor_selector %q: %w", e.AncestorSelector, err)
+		}
+		sel = fetch.NewSelection(sel.Selection.Parent().ClosestMatcher(matcher))
+	}
+	if e.Selector == "" {
+		return sel, nil
+	}
+	return sel.Find(e.Selector), nil
+}
+
 // getTextString extracts text content or attribute values from elements matching the element
 // location, applying regex extraction and length limits.
 func getTextString(e *ElementLocation, sel *fetch.Selection) (string, error) {
@@ -1940,11 +1985,9 @@ func getTextString(e *ElementLocation, sel *fetch.Selection) (string, error) {
 	}
 
 	var fieldStrings []string
-	var fieldSelection *fetch.Selection
-	if e.Selector == "" {
-		fieldSelection = sel
-	} else {
-		fieldSelection = sel.Find(e.Selector)
+	fieldSelection, err := selectLocation(e, sel)
+	if err != nil {
+		return "", err
 	}
 	if slog.Default().Enabled(nil, slog.LevelDebug) {
 		slog.Debug("in getTextString()", "e.Selector", e.Selector, "e.Attr", e.Attr, "e.EntireSubtree", e.EntireSubtree, "len(fieldSelection.Nodes)", len(fieldSelection.Nodes))
@@ -2131,11 +2174,9 @@ func getTextString(e *ElementLocation, sel *fetch.Selection) (string, error) {
 func getHTMLString(e *ElementLocation, sel *fetch.Selection) (string, error) {
 	slog.Debug("getHTMLString()", "e", e, "s", sel)
 
-	var fieldSelection *fetch.Selection
-	if e.Selector == "" {
-		fieldSelection = sel
-	} else {
-		fieldSelection = sel.Find(e.Selector)
+	fieldSelection, err := selectLocation(e, sel)
+	if err != nil {
+		return "", err
 	}
 
 	if len(fieldSelection.Nodes) == 0 {
@@ -2163,7 +2204,6 @@ func getHTMLString(e *ElementLocation, sel *fetch.Selection) (string, error) {
 	htmlStr := strings.Join(parts, HTMLNodeSeparator)
 
 	// regex extract
-	var err error
 	htmlStr, err = extractStringRegex(&e.RegexExtract, htmlStr)
 	if err != nil {
 		return "", err
