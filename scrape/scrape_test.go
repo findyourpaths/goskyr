@@ -3,6 +3,7 @@ package scrape
 import (
 	"context"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -81,6 +82,102 @@ func TestPagePaginatorMaxPagesDoesNotFetchBeyondLimit(t *testing.T) {
 	}
 	if recs[0]["title"] != "First" {
 		t.Fatalf("record title = %q, want First", recs[0]["title"])
+	}
+}
+
+func TestPageContinuationFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name, next string
+		want       int
+	}{
+		{"fetch-miss", "/page-2", 1},
+		{"invalid-next-url", "%zz", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := fetch.NewMemoryCache(nil)
+			cache.Set("https://example.com/page-1", testHTTPResponse(`<article><h2>First</h2></article><a class="next" href="`+tc.next+`">Next</a>`))
+			cfg := &Config{Scrapers: []Scraper{{
+				Name: "list", URL: "https://example.com/page-1", Selector: "article",
+				Paginators: []Paginator{{Location: ElementLocation{Selector: "a.next", Attr: "href"}}},
+				Fields: []Field{{Name: "title", Type: "text", ElementLocations: ElementLocations{{Selector: "h2"}}}},
+			}}}
+			records, err := Page(context.Background(), cache, cfg, &cfg.Scrapers[0], &cfg.Global, true, "")
+			if err == nil || len(records) != tc.want {
+				t.Fatalf("records=%v error=%v, want %d records and error", records, err, tc.want)
+			}
+			if tc.want > 0 && (records[0]["title"] != "First" || records[0][URLFieldName] != cfg.Scrapers[0].URL) {
+				t.Fatalf("completed-page content/provenance changed: %v", records)
+			}
+		})
+	}
+}
+
+type calendarReadCache struct {
+	*fetch.MemoryCache
+	reads int
+}
+
+func (c *calendarReadCache) Get(url string) ([]byte, bool) {
+	c.reads++
+	return c.MemoryCache.Get(url)
+}
+
+func TestCalendarPagination(t *testing.T) {
+	header, err := os.ReadFile("testdata/calendar-header.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := time.Parse("January 2006", "September 2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                         string
+		pages, active, want, records int
+	}{
+		{"below", 5, -1, 5, 0}, {"boundary", 6, -1, 6, 0}, {"beyond", 7, -1, 6, 0}, {"activity-resets", 10, 2, 9, 1}, {"filtered-activity-resets", 10, 2, 9, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := &calendarReadCache{MemoryCache: fetch.NewMemoryCache(nil)}
+			for i := range tc.pages {
+				body := strings.Replace(string(header), "September 2026", start.AddDate(0, i, 0).Format("January 2006"), 1)
+				body = strings.Replace(body, "https://roxannemanning.com/calendar/?month=26-10", fmt.Sprintf("https://example.com/%d", i+1), 1)
+				if i == tc.active {
+					body += "<article></article>"
+				}
+				cache.Set(fmt.Sprintf("https://example.com/%d", i), testHTTPResponse(body))
+			}
+			s := Scraper{URL: "https://example.com/0", Selector: "article", Fields: []Field{{Name: "title", Type: "text", Value: "retained"}}, Filters: []*Filter{{Field: "title", Expression: "^retained$", Match: tc.records > 0}}, Paginators: []Paginator{{Location: ElementLocation{Selector: ".calendar-header__next", Attr: "href"}, MaxPages: tc.pages, CalendarPeriodSelector: ".event-listings__sidebar .calendar-header .sidebar-section-label", CalendarPeriodFormat: "January 2006"}}}
+			recs, err := Page(context.Background(), cache, &Config{}, &s, &GlobalConfig{}, true, "")
+			if err != nil || cache.reads != tc.want || len(recs) != tc.records {
+				t.Fatalf("Page: error=%v reads=%d want=%d records=%d want=%d", err, cache.reads, tc.want, len(recs), tc.records)
+			}
+		})
+	}
+}
+
+func TestCalendarPeriodValidation(t *testing.T) {
+	for _, tc := range []struct {
+		html, format string
+		previous     int
+	}{
+		{"", "January 2006", 0}, {"<h5>bad</h5>", "January 2006", 0},
+		{"<h5>September 2026</h5><h5>September 2026</h5>", "January 2006", 0},
+		{"<h5>September</h5>", "January", 0}, {"<h5>2026</h5>", "2006", 0},
+		{"<h5>September 2026</h5>", "", 0},
+		{"<h5>September 2026</h5>", "January 2006", 2026*int(time.December) + int(time.September)},
+		{"<h5>September 2026</h5>", "January 2006", 2026*int(time.December) + int(time.October)},
+		{"<h5>September 2026</h5>", "January 2006", 2026*int(time.December) + int(time.July)},
+	} {
+		doc, err := fetch.NewDocumentFromString(tc.html)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := calendarState{previous: tc.previous}
+		_, err = state.observe(Paginator{CalendarPeriodSelector: "h5", CalendarPeriodFormat: tc.format}, doc, "article")
+		if err == nil {
+			t.Fatalf("invalid period accepted: %+v", tc)
+		}
 	}
 }
 

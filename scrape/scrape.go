@@ -43,6 +43,8 @@ var DoDebug = true
 
 var DebugGQFind = true
 
+var errContinuationFetch = errors.New("continuation fetch failed")
+
 // var DebugGQFind = false
 
 // ASCII separator characters for unambiguous field/record delimiting.
@@ -476,8 +478,44 @@ func (f *Filter) Initialize(fieldType string) error {
 
 // A Paginator is used to paginate through a website
 type Paginator struct {
-	Location ElementLocation `yaml:"location,omitempty"`
-	MaxPages int             `yaml:"max_pages,omitempty"`
+	Location               ElementLocation `yaml:"location,omitempty"`
+	MaxPages               int             `yaml:"max_pages,omitempty"`
+	CalendarPeriodSelector string          `yaml:"calendar_period_selector,omitempty"`
+	CalendarPeriodFormat   string          `yaml:"calendar_period_format,omitempty"`
+}
+
+type calendarState struct {
+	previous, inactive int
+}
+
+func (state *calendarState) observe(p Paginator, doc *fetch.Document, itemSelector string) (bool, error) {
+	if p.CalendarPeriodSelector == "" && p.CalendarPeriodFormat == "" {
+		return false, nil
+	}
+	headings := doc.Find(p.CalendarPeriodSelector)
+	if headings.Length() != 1 || p.CalendarPeriodSelector == "" || !strings.Contains(p.CalendarPeriodFormat, "2006") {
+		return false, fmt.Errorf("calendar requires one heading and a year-bearing month format")
+	}
+	period, err := time.Parse(p.CalendarPeriodFormat, strings.TrimSpace(headings.Text()))
+	if err != nil {
+		return false, fmt.Errorf("parse calendar period: %w", err)
+	}
+	next := period.AddDate(0, 1, 0)
+	represented, err := time.Parse(p.CalendarPeriodFormat, next.Format(p.CalendarPeriodFormat))
+	if err != nil || represented.Month() != next.Month() {
+		return false, fmt.Errorf("calendar format must represent a month")
+	}
+	ordinal := period.Year()*int(time.December) + int(period.Month())
+	if state.previous != 0 && ordinal != state.previous+1 {
+		return false, fmt.Errorf("calendar period is not the next represented month")
+	}
+	state.previous = ordinal
+	if itemSelector == "" || doc.Find(itemSelector).Length() > 0 {
+		state.inactive = 0
+	} else {
+		state.inactive++
+	}
+	return state.inactive >= 6, nil
 }
 
 // FetchConfig controls how pages are fetched (JS rendering, waits, etc.)
@@ -646,11 +684,19 @@ func Page(ctx context.Context, cache fetch.Cache, c *Config, s *Scraper, globalC
 		return nil, fmt.Errorf("failed to fetch next page %q: %w", u, err)
 	}
 
+	var calendar calendarState
 	for hasNextPage {
 		if gqdoc == nil {
 			return nil, fmt.Errorf("fetch returned nil document without error for URL %q (page %d)", pageURL, currentPage)
 		}
 
+		stop := false
+		if len(s.Paginators) > 0 {
+			stop, err = calendar.observe(s.Paginators[0], gqdoc, s.Selector)
+			if err != nil {
+				return nil, fmt.Errorf("calendar page %q: %w", pageURL, err)
+			}
+		}
 		recs, err := GQDocument(ctx, c, s, gqdoc)
 		if err != nil {
 			return nil, err
@@ -662,11 +708,18 @@ func Page(ctx context.Context, cache fetch.Cache, c *Config, s *Scraper, globalC
 			r[URLFieldName] = pageURL
 		}
 		rs = append(rs, recs...)
+		if stop {
+			break
+		}
 
 		currentPage++
 		hasNextPage, pageURL, gqdoc, err = s.fetchPage(cache, gqdoc, currentPage, pageURL, globalConfig.UserAgent, nil)
 		if err != nil {
-			return nil, fmt.Errorf("failed to fetch next page: %w", err)
+			if !errors.Is(err, errContinuationFetch) {
+				return nil, fmt.Errorf("invalid pagination: %w", err)
+			}
+			s.guessYear(rs, guessYearRef(ctx))
+			return rs, fmt.Errorf("failed to fetch next page: %w", err)
 		}
 		if hasNextPage && visited[normURL(pageURL)] {
 			slog.Debug("pagination loop: already visited URL, stopping", "url", pageURL, "page", currentPage)
@@ -1398,20 +1451,20 @@ func (c *Scraper) fetchPage(cache fetch.Cache, gqdoc *fetch.Document, nextPageI 
 		if strings.EqualFold(strings.TrimSpace(pag.Location.Attr), "href") {
 			baseURL := getBaseURL(currentPageURL, gqdoc)
 			_, nextPageUU, err := GetTextStringAndURL(&pag.Location, fetch.NewSelection(gqdoc.Document.Selection), baseURL)
-			nextPageURL := nextPageUU.String()
 			if err != nil {
 				return false, "", nil, err
 			}
+			nextPageURL := nextPageUU.String()
 			if nextPageURL != "" {
 				if pag.MaxPages > 0 && nextPageI >= pag.MaxPages {
 					return false, "", nil, nil
 				}
 				nextPageDoc, _, err := fetch.GetGQDocument(cache, nextPageURL)
 				if err != nil {
-					return false, "", nil, fmt.Errorf("fetching paginated page %q (page %d): %w", nextPageURL, nextPageI, err)
+					return false, "", nil, fmt.Errorf("%w: fetching paginated page %q (page %d): %w", errContinuationFetch, nextPageURL, nextPageI, err)
 				}
 				if nextPageDoc == nil {
-					return false, "", nil, fmt.Errorf("fetch returned nil document for paginated URL %q (page %d, no error returned)", nextPageURL, nextPageI)
+					return false, "", nil, fmt.Errorf("%w: fetch returned nil document for paginated URL %q (page %d, no error returned)", errContinuationFetch, nextPageURL, nextPageI)
 				}
 				return true, nextPageURL, nextPageDoc, nil
 			}
@@ -1429,10 +1482,10 @@ func (c *Scraper) fetchPage(cache fetch.Cache, gqdoc *fetch.Document, nextPageI 
 				// }
 				nextPageDoc, _, err := fetch.GetGQDocument(cache, currentPageURL) //, &fetch.FetchOpts{Interaction: ia})
 				if err != nil {
-					return false, "", nil, fmt.Errorf("fetching paginated page %q (page %d): %w", currentPageURL, nextPageI, err)
+					return false, "", nil, fmt.Errorf("%w: fetching paginated page %q (page %d): %w", errContinuationFetch, currentPageURL, nextPageI, err)
 				}
 				if nextPageDoc == nil {
-					return false, "", nil, fmt.Errorf("fetch returned nil document for paginated URL %q (page %d, no error returned)", currentPageURL, nextPageI)
+					return false, "", nil, fmt.Errorf("%w: fetch returned nil document for paginated URL %q (page %d, no error returned)", errContinuationFetch, currentPageURL, nextPageI)
 				}
 				return true, currentPageURL, nextPageDoc, nil
 			}
@@ -1443,21 +1496,21 @@ func (c *Scraper) fetchPage(cache fetch.Cache, gqdoc *fetch.Document, nextPageI 
 	baseURL := getBaseURL(currentPageURL, gqdoc)
 	pag := c.Paginators[0]
 	_, nextPageUU, err := GetTextStringAndURL(&pag.Location, fetch.NewSelection(gqdoc.Document.Selection), baseURL)
-	nextPageURL := nextPageUU.String()
 
 	if err != nil {
 		return false, "", nil, err
 	}
+	nextPageURL := nextPageUU.String()
 	if nextPageURL != "" {
 		if pag.MaxPages > 0 && nextPageI >= pag.MaxPages {
 			return false, "", nil, nil
 		}
 		nextPageDoc, _, err := fetch.GetGQDocument(cache, nextPageURL) //, nil)
 		if err != nil {
-			return false, "", nil, fmt.Errorf("fetching next page %q (page %d): %w", nextPageURL, nextPageI, err)
+			return false, "", nil, fmt.Errorf("%w: fetching next page %q (page %d): %w", errContinuationFetch, nextPageURL, nextPageI, err)
 		}
 		if nextPageDoc == nil {
-			return false, "", nil, fmt.Errorf("fetch returned nil document for next page URL %q (page %d, no error returned)", nextPageURL, nextPageI)
+			return false, "", nil, fmt.Errorf("%w: fetch returned nil document for next page URL %q (page %d, no error returned)", errContinuationFetch, nextPageURL, nextPageI)
 		}
 		return true, nextPageURL, nextPageDoc, nil
 	}

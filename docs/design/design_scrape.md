@@ -478,9 +478,12 @@ func DetailPages(ctx, cache, c *Config, s *Scraper, recs, domain) error {
 
 ```yaml
 paginators:
-  - selector: a.next-page
-    attribute: href
+  - location:
+      selector: a.next-page
+      attr: href
     max_pages: 10
+    calendar_period_selector: h5.calendar-month
+    calendar_period_format: January 2006
 ```
 
 ### Execution
@@ -490,6 +493,14 @@ paginators:
 3. Fetch next page
 4. Scrape next page
 5. Repeat until no more pages or max_pages reached
+
+A continuation fetch failure returns completed-page records together with its contextual error after ordinary year processing. Callers preserve both; missing pages never establish calendar completion. Root-fetch, configuration, extraction and represented-period integrity failures retain their error behavior.
+
+Calendar fields are a paired opt-in on the existing paginator. Both absent retains ordinary next-link, page-cap, repeat and fetch-error behavior. The selector must match exactly one represented-month heading, and the Go layout must include a full year and month. Missing, ambiguous, malformed, duplicate, backward or skipped represented months fail with page context; a fetch failure never establishes calendar completion.
+
+Observe item-selector activity before extraction or record filtering. Activity resets the trailing inactive span. Collect and retain the current page's records, then stop before fetching another advertised page after six contiguous represented months without observed items. Empty item selectors conservatively count as activity. Calendar evidence does not depend on hostname, URL month arithmetic or the current clock.
+
+Verified by: `TestCalendarPagination`, `TestCalendarPeriodValidation`, and `TestPagePaginatorMaxPagesDoesNotFetchBeyondLimit`. The calendar test uses a retained desktop-header fragment with explicitly synthetic continuation months and an isolated counting memory cache; it is not a live capture.
 
 ## Configuration File Format
 
@@ -545,8 +556,9 @@ scrapers:
       requires_cta_selector: a.eventitem-meta-export-google
 
     paginators:
-      - selector: a.item-pagination-link--next
-        attribute: href
+      - location:
+          selector: a.item-pagination-link--next
+          attr: href
         max_pages: 5
 ```
 
