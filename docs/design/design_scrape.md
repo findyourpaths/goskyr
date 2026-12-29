@@ -502,6 +502,10 @@ Observe item-selector activity before extraction or record filtering. Activity r
 
 Verified by: `TestCalendarPagination`, `TestCalendarPeriodValidation`, and `TestPagePaginatorMaxPagesDoesNotFetchBeyondLimit`. The calendar test uses a retained desktop-header fragment with explicitly synthetic continuation months and an isolated counting memory cache; it is not a live capture.
 
+`query_param` is an optional field on the existing paginator for script pagers whose next control carries a page number instead of a link, such as `<a data-id="2" class="paginate_button next">`. With `query_param: pageNumber`, the next page is the current page URL with `pageNumber` advanced by one (absent counts as 1), through `addOrReplaceQueryParam`, while the location yields a value; an empty value stops, and a non-numeric current value is an error. The location only signals continuation: an enabled Next control (`attr: data-id`) or, for a list with no pager control in its plain bytes such as New Ventures West's FacetWP directory, a record link (`attr: href`) that disappears past the last page. Without it, the location's value is resolved as a link, as before. It applies to the non-rendered fetch path.
+
+Verified by: `TestPaginatorNextURL`.
+
 ## Configuration File Format
 
 ### Complete Example

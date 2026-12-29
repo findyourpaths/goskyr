@@ -4,7 +4,7 @@ Configuration-driven HTML extraction and existing next-link pagination.
 
 ## Key Types/Functions
 
-- `Paginator` — next-link location, page cap and optional represented-calendar fields.
+- `Paginator` — next-link location, page cap, optional represented-calendar fields and an optional `query_param` that advances one page-number parameter of the current URL while the location matches, for pagers with page numbers or no links.
 - `Page` — collects pages through the configured cache.
 
 ## Conventions

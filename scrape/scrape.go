@@ -2,6 +2,7 @@ package scrape
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -482,6 +484,10 @@ type Paginator struct {
 	MaxPages               int             `yaml:"max_pages,omitempty"`
 	CalendarPeriodSelector string          `yaml:"calendar_period_selector,omitempty"`
 	CalendarPeriodFormat   string          `yaml:"calendar_period_format,omitempty"`
+	// QueryParam, when set, makes the next page the current page URL with this
+	// query parameter's page number advanced by one while the location matches,
+	// for pagers that carry a page number or no link at all.
+	QueryParam string `yaml:"query_param,omitempty"`
 }
 
 type calendarState struct {
@@ -528,17 +534,6 @@ type FetchConfig struct {
 	InfiniteScrollSelector string `yaml:"infinite_scroll_selector,omitempty"` // CSS selector for "Load More" button (Rod clicks it repeatedly)
 }
 
-// Pagination configures multi-page extraction
-type Pagination struct {
-	Type           string `yaml:"type"`            // query_param, scroll, next_button
-	ParamName      string `yaml:"param_name"`      // for query_param: e.g. "start", "page"
-	StartValue     int    `yaml:"start_value"`     // starting value (usually 0)
-	Increment      int    `yaml:"increment"`       // increment per page
-	MaxPages       int    `yaml:"max_pages"`       // safety limit
-	ButtonSelector string `yaml:"button_selector"` // for scroll/next_button types
-	WaitMs         int    `yaml:"wait_ms"`         // delay between pages (milliseconds)
-}
-
 // A Scraper contains all the necessary config parameters and structs needed
 // to extract the desired information from a website
 type Scraper struct {
@@ -556,7 +551,6 @@ type Scraper struct {
 
 	// New declarative config fields
 	Fetch         *FetchConfig   `yaml:"fetch,omitempty"`          // Fetch configuration
-	Pagination    *Pagination    `yaml:"pagination,omitempty"`     // Declarative pagination
 	DerivedFields []DerivedField `yaml:"derived_fields,omitempty"` // Template-based field derivation
 
 	// MergeKey makes this an independent scraper (not a detail-page follower).
@@ -1495,12 +1489,15 @@ func (c *Scraper) fetchPage(cache fetch.Cache, gqdoc *fetch.Document, nextPageI 
 
 	baseURL := getBaseURL(currentPageURL, gqdoc)
 	pag := c.Paginators[0]
-	_, nextPageUU, err := GetTextStringAndURL(&pag.Location, fetch.NewSelection(gqdoc.Document.Selection), baseURL)
+	nextPageValue, nextPageUU, err := GetTextStringAndURL(&pag.Location, fetch.NewSelection(gqdoc.Document.Selection), baseURL)
 
 	if err != nil {
 		return false, "", nil, err
 	}
-	nextPageURL := nextPageUU.String()
+	nextPageURL, err := PaginatorNextURL(pag, currentPageURL, nextPageValue, nextPageUU)
+	if err != nil {
+		return false, "", nil, err
+	}
 	if nextPageURL != "" {
 		if pag.MaxPages > 0 && nextPageI >= pag.MaxPages {
 			return false, "", nil, nil
@@ -1516,6 +1513,26 @@ func (c *Scraper) fetchPage(cache fetch.Cache, gqdoc *fetch.Document, nextPageI 
 	}
 
 	return false, "", nil, nil
+}
+
+// PaginatorNextURL returns the next page URL: the resolved link, or with
+// QueryParam the current URL with that page number advanced while the location matches.
+func PaginatorNextURL(pag Paginator, currentPageURL, value string, linkURL *url.URL) (string, error) {
+	if pag.QueryParam == "" {
+		return linkURL.String(), nil
+	}
+	if strings.TrimSpace(value) == "" {
+		return "", nil
+	}
+	u, err := url.Parse(currentPageURL)
+	if err != nil {
+		return "", err
+	}
+	page, err := strconv.Atoi(cmp.Or(u.Query().Get(pag.QueryParam), "1"))
+	if err != nil {
+		return "", fmt.Errorf("paginator %s is not a page number: %w", pag.QueryParam, err)
+	}
+	return addOrReplaceQueryParam(currentPageURL, pag.QueryParam, strconv.Itoa(page+1))
 }
 
 func addOrReplaceQueryParam(rawURL string, paramName string, paramValue string) (string, error) {
