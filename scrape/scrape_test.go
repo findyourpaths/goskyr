@@ -59,6 +59,30 @@ func TestPagePaginatorMaxPagesDoesNotFetchBeyondLimit(t *testing.T) {
 	}
 }
 
+func TestPageWithReadsCountsMatchesBeforeFilters(t *testing.T) {
+	const root = "https://example.com"
+	cache := fetch.NewMemoryCache(nil)
+	cache.Set(root+"/absent", testHTTPResponse(`<main>Calendar</main><a class="next" href="/empty">Next</a>`))
+	cache.Set(root+"/empty", testHTTPResponse(`<main class="events"></main><a class="next" href="/filtered">Next</a>`))
+	cache.Set(root+"/filtered", testHTTPResponse(`<main class="events"><article>First</article><article>Second</article></main>`))
+	scraper := &Scraper{URL: root + "/absent", Selector: ".events article",
+		Paginators: []Paginator{{Location: ElementLocation{Selector: "a.next", Attr: "href"}}},
+		Fields:     []Field{{Name: "title", Type: "text", Value: "discard"}},
+		Filters:    []*Filter{{Field: "title", Expression: "^discard$", Match: false}},
+	}
+	config := &Config{}
+	records, reads, err := PageWithReads(t.Context(), cache, config, scraper, &config.Global, "")
+	if err != nil || len(records) != 0 || len(reads) != 3 {
+		t.Fatalf("records=%v reads=%v err=%v, want three read pages and no records", records, reads, err)
+	}
+	for i, path := range []string{"/absent", "/empty", "/filtered"} {
+		want := []int{0, 0, 2}[i]
+		if read := reads[i]; read.URL != root+path || read.Matches == nil || *read.Matches != want {
+			t.Errorf("page %s: got %+v, want %d matches", path, read, want)
+		}
+	}
+}
+
 func TestPageContinuationFailureClassification(t *testing.T) {
 	for _, tc := range []struct {
 		name, next string

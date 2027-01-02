@@ -597,6 +597,24 @@ func FindByName(config *Config, scraperName string) *Scraper {
 // of dynamic fields, ie fields that don't have a predefined value and that are
 // present on the main page (not detail pages). This is used by the ML feature generation.
 func Page(ctx context.Context, cache fetch.Cache, c *Config, s *Scraper, globalConfig *GlobalConfig, rawDyn bool, path string) (output.Records, error) {
+	return page(ctx, cache, c, s, globalConfig, path, nil)
+}
+
+// PageRead records a list page's address and pre-filter selector count.
+// Matches is nil for a failed read.
+type PageRead struct {
+	URL     string
+	Matches *int
+}
+
+// PageWithReads scrapes the same pages as Page and reports their selector counts.
+func PageWithReads(ctx context.Context, cache fetch.Cache, c *Config, s *Scraper, globalConfig *GlobalConfig, path string) (output.Records, []PageRead, error) {
+	var reads []PageRead
+	records, err := page(ctx, cache, c, s, globalConfig, path, &reads)
+	return records, reads, err
+}
+
+func page(ctx context.Context, cache fetch.Cache, c *Config, s *Scraper, globalConfig *GlobalConfig, path string, reads *[]PageRead) (output.Records, error) {
 	// Tracing
 	ctx, span := otel.Tracer("github.com/findyourpaths/goskyr/scrape").Start(ctx, "scrape.Page")
 
@@ -675,6 +693,7 @@ func Page(ctx context.Context, cache fetch.Cache, c *Config, s *Scraper, globalC
 
 	hasNextPage, pageURL, gqdoc, err := s.fetchPage(cache, nil, currentPage, u, globalConfig.UserAgent, s.Interaction)
 	if err != nil {
+		appendPageRead(reads, u, nil)
 		return nil, fmt.Errorf("failed to fetch next page %q: %w", u, err)
 	}
 
@@ -691,7 +710,12 @@ func Page(ctx context.Context, cache fetch.Cache, c *Config, s *Scraper, globalC
 				return nil, fmt.Errorf("calendar page %q: %w", pageURL, err)
 			}
 		}
-		recs, err := GQDocument(ctx, c, s, gqdoc)
+		var matches *int
+		if reads != nil {
+			matches = new(int)
+		}
+		recs, err := gqDocument(ctx, c, s, gqdoc, matches)
+		appendPageRead(reads, pageURL, matches)
 		if err != nil {
 			return nil, err
 		}
@@ -712,6 +736,7 @@ func Page(ctx context.Context, cache fetch.Cache, c *Config, s *Scraper, globalC
 			if !errors.Is(err, errContinuationFetch) {
 				return nil, fmt.Errorf("invalid pagination: %w", err)
 			}
+			appendPageRead(reads, pageURL, nil)
 			s.guessYear(rs, guessYearRef(ctx))
 			return rs, fmt.Errorf("failed to fetch next page: %w", err)
 		}
@@ -728,6 +753,12 @@ func Page(ctx context.Context, cache fetch.Cache, c *Config, s *Scraper, globalC
 	return rs, nil
 }
 
+func appendPageRead(reads *[]PageRead, address string, matches *int) {
+	if reads != nil {
+		*reads = append(*reads, PageRead{URL: address, Matches: matches})
+	}
+}
+
 // GQDocument fetches and returns all records from a website according to the
 // Scraper's paramaters. When rawDyn is set to true the records returned are
 // not processed according to their type but instead the raw values based
@@ -735,6 +766,10 @@ func Page(ctx context.Context, cache fetch.Cache, c *Config, s *Scraper, globalC
 // of dynamic fields, ie fields that don't have a predefined value and that are
 // present on the main page (not detail pages). This is used by the ML feature generation.
 func GQDocument(ctx context.Context, c *Config, s *Scraper, gqdoc *fetch.Document) (output.Records, error) {
+	return gqDocument(ctx, c, s, gqdoc, nil)
+}
+
+func gqDocument(ctx context.Context, c *Config, s *Scraper, gqdoc *fetch.Document, matches *int) (output.Records, error) {
 	// Tracing
 	ctx, span := otel.Tracer("github.com/findyourpaths/goskyr/scrape").Start(ctx, fmt.Sprintf("scrape.GQDocument(%q, %q)", c.ID.String(), s.Selector))
 
@@ -811,6 +846,9 @@ func GQDocument(ctx context.Context, c *Config, s *Scraper, gqdoc *fetch.Documen
 		}
 	}
 
+	if matches != nil {
+		*matches = found.Length()
+	}
 	if s.Strategy == "sequential" {
 		rets, err := scrapeSequential(ctx, c, s, found, baseURL, gqdoc)
 		if err != nil {
@@ -1419,10 +1457,10 @@ func (c *Scraper) fetchPage(cache fetch.Cache, gqdoc *fetch.Document, nextPageI 
 				}
 				nextPageDoc, _, err := fetch.GetGQDocument(cache, nextPageURL)
 				if err != nil {
-					return false, "", nil, fmt.Errorf("%w: fetching paginated page %q (page %d): %w", errContinuationFetch, nextPageURL, nextPageI, err)
+					return false, nextPageURL, nil, fmt.Errorf("%w: fetching paginated page %q (page %d): %w", errContinuationFetch, nextPageURL, nextPageI, err)
 				}
 				if nextPageDoc == nil {
-					return false, "", nil, fmt.Errorf("%w: fetch returned nil document for paginated URL %q (page %d, no error returned)", errContinuationFetch, nextPageURL, nextPageI)
+					return false, nextPageURL, nil, fmt.Errorf("%w: fetch returned nil document for paginated URL %q (page %d, no error returned)", errContinuationFetch, nextPageURL, nextPageI)
 				}
 				return true, nextPageURL, nextPageDoc, nil
 			}
@@ -1440,10 +1478,10 @@ func (c *Scraper) fetchPage(cache fetch.Cache, gqdoc *fetch.Document, nextPageI 
 				// }
 				nextPageDoc, _, err := fetch.GetGQDocument(cache, currentPageURL) //, &fetch.FetchOpts{Interaction: ia})
 				if err != nil {
-					return false, "", nil, fmt.Errorf("%w: fetching paginated page %q (page %d): %w", errContinuationFetch, currentPageURL, nextPageI, err)
+					return false, currentPageURL, nil, fmt.Errorf("%w: fetching paginated page %q (page %d): %w", errContinuationFetch, currentPageURL, nextPageI, err)
 				}
 				if nextPageDoc == nil {
-					return false, "", nil, fmt.Errorf("%w: fetch returned nil document for paginated URL %q (page %d, no error returned)", errContinuationFetch, currentPageURL, nextPageI)
+					return false, currentPageURL, nil, fmt.Errorf("%w: fetch returned nil document for paginated URL %q (page %d, no error returned)", errContinuationFetch, currentPageURL, nextPageI)
 				}
 				return true, currentPageURL, nextPageDoc, nil
 			}
@@ -1468,10 +1506,10 @@ func (c *Scraper) fetchPage(cache fetch.Cache, gqdoc *fetch.Document, nextPageI 
 		}
 		nextPageDoc, _, err := fetch.GetGQDocument(cache, nextPageURL) //, nil)
 		if err != nil {
-			return false, "", nil, fmt.Errorf("%w: fetching next page %q (page %d): %w", errContinuationFetch, nextPageURL, nextPageI, err)
+			return false, nextPageURL, nil, fmt.Errorf("%w: fetching next page %q (page %d): %w", errContinuationFetch, nextPageURL, nextPageI, err)
 		}
 		if nextPageDoc == nil {
-			return false, "", nil, fmt.Errorf("%w: fetch returned nil document for next page URL %q (page %d, no error returned)", errContinuationFetch, nextPageURL, nextPageI)
+			return false, nextPageURL, nil, fmt.Errorf("%w: fetch returned nil document for next page URL %q (page %d, no error returned)", errContinuationFetch, nextPageURL, nextPageI)
 		}
 		return true, nextPageURL, nextPageDoc, nil
 	}
